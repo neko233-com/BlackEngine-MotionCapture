@@ -1,0 +1,20 @@
+---
+name: blackengine-motioncapture
+description: Develop the optional BlackEngine motion-capture and local pose-retarget module with explicit bounded ownership, calibrated quaternion math and honest provider qualification.
+---
+
+# BlackEngine MotionCapture
+
+Read the repository AGENTS.md and README before editing. The current repository is a scaffold; no shipped source or verified device capability yet.
+
+## Architecture invariants
+
+1. Capture frame ownership and OS permissions belong to the shared MediaDevices layer. Prefer owned buffers; bind provider, device, generation, timestamp and sequence. No default device access.
+2. Inference is optional and isolated. It returns status and typed landmarks with coordinate conventions, validity and known/unknown confidence. A landmark position is not a quaternion rotation.
+3. Joint solving explicitly validates calibrated geometry and refuses underdetermined/missing information. Retarget uses a single admitted topology and exact one-to-one parent-preserving map, explicit bind and basis rotations, finite normalized XYZW Hamilton quaternions, and unchanged target rest translations in the first rotation-only scope.
+4. Successful frame application advances the stream exactly once. On malformed/foreign/stale/low-confidence input, return a typed error without partial mutation. Report gaps rather than inventing frames.
+5. Do not claim ML, camera, hardware or performance support from synthetic math or mock providers. No network model fetch or private frame upload. Optional models require separately approved immutable artifact custody and licensing.
+
+## Verification after source is qualified
+
+Use exact supported Wang compiler and explicit CWANG=0 on standard free public hosted runners. Check strict ownership, then focused synthetic tests: identity/bind pose, noncommuting rotation/basis, map/root/parent errors, nonfinite/low confidence, stale generation and sequence, unchanged state on rejection, closure and owned output. Actual inference and physical hardware need distinct verification receipts. Do not create a release from unqualified source.
