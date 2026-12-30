@@ -1,0 +1,77 @@
+import "../src/MotionCapture.wang" as MotionCapture;
+import MediaDevices;
+fn Source()->MotionCapture.Skeleton{
+    return new MotionCapture.Skeleton{Ids:["Root","Arm"],Parents:[-1,0],
+        BindRotations:[0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0],
+        BindTranslations:[0.0,0.0,0.0,1.0,0.0,0.0]};
+}
+fn Target()->MotionCapture.Skeleton{
+    return new MotionCapture.Skeleton{Ids:["Hip","UpperArm"],Parents:[-1,0],
+        BindRotations:[0.0,0.0,0.0,1.0,0.0,0.7071067811865476,0.0,0.7071067811865476],
+        BindTranslations:[0.0,0.0,0.0,2.0,1.0,0.0]};
+}
+fn Basis()->[float64]{return [0.0,0.0,0.0,1.0,0.0,0.0,0.7071067811865476,0.7071067811865476];}
+fn Near(value:float64,expected:float64){Assert(Math.Abs(value-expected)<0.000000001);}
+fn Observation(sha:string,generation:int64,seq:int64,time:int64,confidence:float64)->MotionCapture.PoseObservation{
+    return new MotionCapture.PoseObservation{Provider:"Mock",DeviceIdentifier:"Recorded01",Generation:generation,Sequence:seq,TimestampNanoseconds:time,
+        SchemaSha256:sha.AsBytes().AsString(),LocalRotations:[0.0,0.0,0.0,1.0,0.7071067811865476,0.0,0.0,0.7071067811865476],
+        Confidence:[1.0,confidence]};
+}
+@Test fn RotationBasisAndOwnedPose(){
+    const s=Source();const t=Target();const hash=MotionCapture.SchemaSha256(s);const targetHash=MotionCapture.SchemaSha256(t);
+    var map=[0,1];var basis=Basis();
+    var stream=MotionCapture.Create(s,t,map,basis,"Mock","Recorded01",7,0.75);Assert(stream.Ready());AssertEq(stream.SourceSchema(),hash);
+    // After plan creation, mutable inputs do not alter the private copied basis/map.
+    map[1]=0;basis[6]=0.0;
+    const frame=Observation(hash,7,10,1000,0.9);const result=stream.Apply(frame);Assert(result.Ok);
+    AssertEq(result.TargetSchemaSha256,targetHash);AssertEq(result.MissingSequences,0);
+    // Source +90 around X; basis +90 around Z maps X to Y. Target bind
+    // +90 around Y followed by +90 Y delta yields a 180-degree Y rotation.
+    Near(result.LocalRotations[4],0.0);Near(Math.Abs(result.LocalRotations[5]),1.0);Near(result.LocalRotations[6],0.0);Near(result.LocalRotations[7],0.0);
+    Near(result.LocalTranslations[3],2.0);Near(result.LocalTranslations[4],1.0);
+    const low=stream.Apply(Observation(hash,7,11,1100,0.1));Assert(!low.Ok);AssertEq(stream.LastSequence(),10);
+    const foreign=stream.Apply(Observation(hash,8,11,1100,1.0));Assert(!foreign.Ok);
+    const stale=stream.Apply(Observation(hash,7,10,1200,1.0));Assert(!stale.Ok);
+    const time=stream.Apply(Observation(hash,7,11,999,1.0));Assert(!time.Ok);AssertEq(stream.LastSequence(),10);
+    const gap=stream.Apply(Observation(hash,7,13,1300,1.0));Assert(gap.Ok);AssertEq(gap.MissingSequences,2);AssertEq(stream.LastSequence(),13);
+    Assert(stream.Close());Assert(!stream.Close());Assert(!stream.Apply(Observation(hash,7,14,1400,1.0)).Ok);
+}
+@Test fn RejectMalformedMapAndPose(){
+    const s=Source();const t=Target();const hash=MotionCapture.SchemaSha256(s);
+    Assert(!MotionCapture.Create(s,t,[0,0],Basis(),"Mock","Recorded01",7,0.75).Ready());
+    Assert(!MotionCapture.Create(s,t,[1,0],Basis(),"Mock","Recorded01",7,0.75).Ready());
+    Assert(!MotionCapture.Create(s,t,[0,1],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,1.0],"Mock","Recorded01",7,0.75).Ready());
+    var stream=MotionCapture.Create(s,t,[0,1],Basis(),"Mock","Recorded01",7,0.75);Assert(stream.Ready());
+    var frame=Observation(hash,7,1,0,1.0);frame.LocalRotations=[0.0,0.0,0.0,0.0,0.0,0.0,0.0,1.0];
+    Assert(!stream.Apply(frame).Ok);AssertEq(stream.LastSequence(),0);
+    Assert(!stream.Apply(Observation("wrong",7,1,0,1.0)).Ok);
+    Assert(stream.Apply(Observation(hash,7,1,0,1.0)).Ok);Assert(stream.Close());
+}
+
+@Test fn NonIdentitySourceBindOrder(){
+    var source=Source();source.BindRotations=[0.0,0.0,0.0,1.0,0.0,0.0,0.7071067811865476,0.7071067811865476];
+    const target=Target();const sha=MotionCapture.SchemaSha256(source);
+    var stream=MotionCapture.Create(source,target,[0,1],Basis(),"Mock","Recorded01",7,0.75);Assert(stream.Ready());
+    // Source bind Z+90 then local delta X+90: qz*qx=(.5,.5,.5,.5).
+    // The inverse bind must multiply on the left to recover X+90.
+    var pose=Observation(sha,7,1,0,1.0);pose.LocalRotations=[0.0,0.0,0.0,1.0,0.5,0.5,0.5,0.5];
+    const result=stream.Apply(pose);Assert(result.Ok);
+    Near(result.LocalRotations[4],0.0);Near(Math.Abs(result.LocalRotations[5]),1.0);
+    Near(result.LocalRotations[6],0.0);Near(result.LocalRotations[7],0.0);
+    Assert(stream.Close());
+}
+
+@Test fn SharedMediaFrameProvenanceIsReadOnly(){
+    const device=new MediaDevices.DeviceIdentity{Provider:"Mock",Identifier:"Recorded01",Generation:7};
+    const other=new MediaDevices.DeviceIdentity{Provider:"Mock",Identifier:"Recorded01",Generation:8};
+    const format=new MediaDevices.VideoFormat{Width:1,Height:1,PixelFormat:2,Stride:4,ByteCount:4};
+    const frame=new MediaDevices.VideoFrame{Format:format,TimestampNanoseconds:1000,Sequence:1,Bytes:Crypto.HexDecodeBytes("102030ff")};
+    const bad=new MediaDevices.VideoFrame{Format:format,TimestampNanoseconds:1000,Sequence:1,Bytes:Bytes.New(3)};
+    const source=Source();const sha=MotionCapture.SchemaSha256(source);
+    var stream=MotionCapture.CreateForDevice(source,Target(),[0,1],Basis(),device,0.75);Assert(stream.Ready());
+    const pose=Observation(sha,7,1,1000,1.0);
+    Assert(MotionCapture.MatchesCapturedFrame(pose,device,frame));Assert(!MotionCapture.MatchesCapturedFrame(pose,other,frame));
+    Assert(!MotionCapture.MatchesCapturedFrame(pose,device,bad));
+    Assert(!MotionCapture.MatchesCapturedFrame(Observation(sha,7,2,1000,1.0),device,frame));
+    Assert(stream.Apply(pose).Ok);AssertEq(Crypto.HexEncode(frame.Bytes),"102030ff");Assert(stream.Close());
+}

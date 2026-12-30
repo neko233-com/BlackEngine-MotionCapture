@@ -1,0 +1,8 @@
+version = 3
+
+[[packages]]
+name = "MediaDevices"
+git = "https://github.com/neko233-com/BlackEngine-MediaDevices"
+selector = "branch"
+tag = "main"
+commit = "24c23a4da590147d5b7b30aed601d0f12dae8fc9"

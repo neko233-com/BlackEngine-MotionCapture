@@ -1,0 +1,8 @@
+[package]
+name = "blackengine-motioncapture"
+version = "0.1.0"
+entry = "src/MotionCapture.wang"
+description = "Pure checked local quaternion pose stream and rotation-only skeleton retarget contract; no hardware or inference runtime"
+
+[dependencies]
+MediaDevices = { git = "https://github.com/neko233-com/BlackEngine-MediaDevices", branch = "main" }

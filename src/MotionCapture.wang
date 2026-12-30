@@ -1,0 +1,157 @@
+// BlackEngine-MotionCapture: pure rotation-only local pose retargeting.
+// Explicit right-handed quaternion XYZW, Hamilton multiplication, active
+// rotations. No camera, models, inference, wall-clock, device or engine writes.
+import MediaDevices;
+pub class Skeleton {
+    Ids:[string];Parents:[int32];BindRotations:[float64];BindTranslations:[float64];
+}
+pub class PoseObservation {
+    Provider:string;DeviceIdentifier:string;Generation:int64;
+    TimestampNanoseconds:int64;Sequence:int64;SchemaSha256:string;
+    LocalRotations:[float64];Confidence:[float64];
+}
+pub class RetargetedPose {
+    Ok:bool;Code:string;TargetSchemaSha256:string;Generation:int64;
+    TimestampNanoseconds:int64;Sequence:int64;MissingSequences:int64;
+    LocalRotations:[float64];LocalTranslations:[float64];
+}
+struct Quaternion {X:float64;Y:float64;Z:float64;W:float64;}
+fn Q(x:float64,y:float64,z:float64,w:float64)->Quaternion{return new Quaternion{X:x,Y:y,Z:z,W:w};}
+fn Finite(v:float64)->bool{return v-v==0.0;}
+fn Norm(q:Quaternion)->float64{return q.X*q.X+q.Y*q.Y+q.Z*q.Z+q.W*q.W;}
+fn Unit(q:Quaternion)->bool{
+    if(!Finite(q.X)||!Finite(q.Y)||!Finite(q.Z)||!Finite(q.W)||Math.Abs(q.X)>1.001||Math.Abs(q.Y)>1.001||Math.Abs(q.Z)>1.001||Math.Abs(q.W)>1.001){return false;}
+    const n=Norm(q);return n>=0.999&&n<=1.001;
+}
+fn Normalize(q:Quaternion)->Quaternion{
+    const s=1.0/Math.Sqrt(Norm(q));
+    return Q(q.X*s,q.Y*s,q.Z*s,q.W*s);
+}
+fn Mul(a:Quaternion,b:Quaternion)->Quaternion{
+    return Q(a.W*b.X+a.X*b.W+a.Y*b.Z-a.Z*b.Y,
+             a.W*b.Y-a.X*b.Z+a.Y*b.W+a.Z*b.X,
+             a.W*b.Z+a.X*b.Y-a.Y*b.X+a.Z*b.W,
+             a.W*b.W-a.X*b.X-a.Y*b.Y-a.Z*b.Z);
+}
+fn Conjugate(q:Quaternion)->Quaternion{return Q(-q.X,-q.Y,-q.Z,q.W);}
+fn ReadQ(values:[float64],index:int32)->Quaternion{
+    const n=index*4;return Q(values[n],values[n+1],values[n+2],values[n+3]);
+}
+fn StableId(value:string,max:int32)->bool{
+    const raw=value.AsBytes();if(raw.Len()<1||raw.Len()>max){return false;}
+    for i in 0..raw.Len(){const c=raw[i];if(!((c>=48&&c<=57)||(c>=65&&c<=90)||(c>=97&&c<=122)||c==45||c==46||c==95)){return false;}}
+    return true;
+}
+pub fn SchemaSha256(skeleton:Skeleton)->string{
+    const n=skeleton.Ids.Len();
+    if(n<1||n>256||skeleton.Parents.Len()!=n||skeleton.BindRotations.Len()!=n*4||skeleton.BindTranslations.Len()!=n*3){return "";}
+    var seen:Map<string,bool> = Map.New();var wire="BlackEngine-MotionCapture/Skeleton/1\n";
+    for i in 0..n{
+        const id=skeleton.Ids[i];const parent=skeleton.Parents[i];
+        if(!StableId(id,64)||seen.Has(id)||(i==0&&parent!= -1)||(i>0&&(parent<0||parent>=i))){return "";}
+        seen.Set(id,true);const bind=ReadQ(skeleton.BindRotations,i);if(!Unit(bind)){return "";}
+        wire+=id+"|"+ToString(parent);
+        // Exact input float64 bits, not locale-dependent decimal formatting.
+        for j in 0..4{wire+="|"+ToString(Math.Float64ToBits(skeleton.BindRotations[i*4+j]));}
+        for j in 0..3{
+            const v=skeleton.BindTranslations[i*3+j];
+            if(!Finite(v)||Math.Abs(v)>1000000.0){return "";}
+            wire+="|"+ToString(Math.Float64ToBits(v));
+        }
+        wire+="\n";
+    }
+    return Crypto.Sha256(wire);
+}
+fn Rejected(code:string)->RetargetedPose{
+    return new RetargetedPose{Ok:false,Code:code,TargetSchemaSha256:"",Generation:0,TimestampNanoseconds:0,Sequence:0,
+        MissingSequences:0,LocalRotations:[],LocalTranslations:[]};
+}
+pub class RetargetStream {
+    private Opened:bool;private Code:string;private Provider:string;private DeviceIdentifier:string;
+    private Generation:int64;private SourceSha:string;private TargetSha:string;private Threshold:float64;
+    private SourceBind:[float64];private TargetBind:[float64];private TargetOffset:[float64];
+    private MapToSource:[int32];private AxisBasis:[float64];
+    private LastSeq:int64;private LastTime:int64;
+    pub fn Ready()->bool{return self.Opened;}
+    pub fn Error()->string{return self.Code;}
+    pub fn SourceSchema()->string{return self.SourceSha;}
+    pub fn TargetSchema()->string{return self.TargetSha;}
+    pub fn LastSequence()->int64{return self.LastSeq;}
+    pub fn Close()->bool{
+        if(!self.Opened){return false;}
+        self.Opened=false;self.Code="closed";self.SourceBind=[];self.TargetBind=[];self.TargetOffset=[];self.MapToSource=[];self.AxisBasis=[];
+        return true;
+    }
+    // Input is immutable during this synchronous call. Candidate output is
+    // freshly owned; no input list or provider buffer is retained. Failure
+    // leaves the accepted sequence and timestamp unchanged.
+    pub fn Apply(observation:PoseObservation)->RetargetedPose{
+        if(!self.Opened){return Rejected("closed_or_invalid");}
+        if(observation.Provider!=self.Provider||observation.DeviceIdentifier!=self.DeviceIdentifier||observation.Generation!=self.Generation
+            ||observation.SchemaSha256!=self.SourceSha){return Rejected("foreign_generation_or_schema");}
+        if(observation.Sequence<=0||observation.TimestampNanoseconds<0||observation.Sequence<=self.LastSeq
+            ||(self.LastSeq>0&&observation.TimestampNanoseconds<=self.LastTime)){return Rejected("stale_or_nonmonotonic");}
+        const n=self.MapToSource.Len();if(observation.LocalRotations.Len()!=n*4||observation.Confidence.Len()!=n){return Rejected("pose_shape");}
+        var quats:[float64]=[];var offsets:[float64]=[];
+        for i in 0..n {
+            const source=self.MapToSource[i];const confidence=observation.Confidence[source];
+            if(!Finite(confidence)||confidence<self.Threshold||confidence>1.0){return Rejected("confidence");}
+            const sample=ReadQ(observation.LocalRotations,source);if(!Unit(sample)){return Rejected("rotation");}
+            const bind=ReadQ(self.SourceBind,source);const target=ReadQ(self.TargetBind,i);const basis=ReadQ(self.AxisBasis,i);
+            const delta=Mul(Conjugate(bind),Normalize(sample));
+            const rotated=Mul(Mul(basis,delta),Conjugate(basis));
+            const candidate=Mul(target,rotated);if(!Unit(candidate)){return Rejected("retarget_rotation");}
+            const q=Normalize(candidate);
+            quats.Push(q.X);quats.Push(q.Y);quats.Push(q.Z);quats.Push(q.W);
+            offsets.Push(self.TargetOffset[i*3]);offsets.Push(self.TargetOffset[i*3+1]);offsets.Push(self.TargetOffset[i*3+2]);
+        }
+        var missing:int64=0;if(self.LastSeq>0){missing=observation.Sequence-self.LastSeq-1;}
+        self.LastSeq=observation.Sequence;self.LastTime=observation.TimestampNanoseconds;
+        return new RetargetedPose{Ok:true,Code:"",TargetSchemaSha256:self.TargetSha.AsBytes().AsString(),
+            Generation:self.Generation,TimestampNanoseconds:self.LastTime,Sequence:self.LastSeq,
+            MissingSequences:missing,LocalRotations:quats,LocalTranslations:offsets};
+    }
+}
+fn BadStream(code:string)->RetargetStream{
+    return new RetargetStream{Opened:false,Code:code,Provider:"",DeviceIdentifier:"",Generation:0,SourceSha:"",TargetSha:"",Threshold:1.0,
+        SourceBind:[],TargetBind:[],TargetOffset:[],MapToSource:[],AxisBasis:[],LastSeq:0,LastTime:0};
+}
+// All joints mapped one-to-one in the same parent hierarchy. Basis is an
+// explicit calibrated rotation from source-local delta axes into target-local
+// delta axes (per target joint), not inferred from bone names or proportions.
+pub fn Create(source:Skeleton,target:Skeleton,map:[int32],basis:[float64],provider:string,deviceIdentifier:string,generation:int64,minimumConfidence:float64)->RetargetStream{
+    const identity=new MediaDevices.DeviceIdentity{Provider:provider,Identifier:deviceIdentifier,Generation:generation};
+    if(!MediaDevices.IsValidDevice(identity)||!Finite(minimumConfidence)||minimumConfidence<0.0||minimumConfidence>1.0){return BadStream("identity_or_threshold");}
+    const sourceSha=SchemaSha256(source);const targetSha=SchemaSha256(target);
+    const n=target.Ids.Len();if(sourceSha==""||targetSha==""||source.Ids.Len()!=n||map.Len()!=n||basis.Len()!=n*4){return BadStream("schema_or_map_shape");}
+    var seen:Map<int32,bool> = Map.New();var mapping:[int32]=[];var bindAxes:[float64]=[];
+    var sourceBind:[float64]=[];var targetBind:[float64]=[];var offsets:[float64]=[];
+    for i in 0..n {
+        const s=map[i];if(s<0||s>=n||seen.Has(s)){return BadStream("nonbijective_map");}
+        if((i==0&&s!=0)||(i>0&&source.Parents[s]!=map[target.Parents[i]])){return BadStream("parent_mapping");}
+        seen.Set(s,true);mapping.Push(s);
+        const ax=ReadQ(basis,i);if(!Unit(ax)){return BadStream("basis");}const b=Normalize(ax);
+        bindAxes.Push(b.X);bindAxes.Push(b.Y);bindAxes.Push(b.Z);bindAxes.Push(b.W);
+        const a=Normalize(ReadQ(source.BindRotations,i));const t=Normalize(ReadQ(target.BindRotations,i));
+        sourceBind.Push(a.X);sourceBind.Push(a.Y);sourceBind.Push(a.Z);sourceBind.Push(a.W);
+        targetBind.Push(t.X);targetBind.Push(t.Y);targetBind.Push(t.Z);targetBind.Push(t.W);
+        offsets.Push(target.BindTranslations[i*3]);offsets.Push(target.BindTranslations[i*3+1]);offsets.Push(target.BindTranslations[i*3+2]);
+    }
+    return new RetargetStream{Opened:true,Code:"",Provider:provider.AsBytes().AsString(),DeviceIdentifier:deviceIdentifier.AsBytes().AsString(),
+        Generation:generation,SourceSha:sourceSha,TargetSha:targetSha,Threshold:minimumConfidence,SourceBind:sourceBind,TargetBind:targetBind,TargetOffset:offsets,
+        MapToSource:mapping,AxisBasis:bindAxes,LastSeq:0,LastTime:0};
+}
+
+// Typed shared device identity, not an OS permission or mock lease receipt.
+pub fn CreateForDevice(source:Skeleton,target:Skeleton,map:[int32],basis:[float64],device:MediaDevices.DeviceIdentity,minimumConfidence:float64)->RetargetStream{
+    if(!MediaDevices.IsValidDevice(device)){return BadStream("identity_or_threshold");}
+    return Create(source,target,map,basis,device.Provider,device.Identifier,device.Generation,minimumConfidence);
+}
+// Pure provenance check for a caller-owned inference response. Does not
+// acquire media, execute inference or authenticate an untrusted provider.
+// Neither the frame bytes nor the observation is retained.
+pub fn MatchesCapturedFrame(observation:PoseObservation,device:MediaDevices.DeviceIdentity,frame:MediaDevices.VideoFrame)->bool{
+    return MediaDevices.IsValidDevice(device)&&MediaDevices.IsValidVideoFrame(frame)&&
+        observation.Provider==device.Provider&&observation.DeviceIdentifier==device.Identifier&&
+        observation.Generation==device.Generation&&observation.TimestampNanoseconds==frame.TimestampNanoseconds&&observation.Sequence==frame.Sequence;
+}

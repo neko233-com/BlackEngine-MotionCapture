@@ -5,7 +5,7 @@ description: Develop the optional BlackEngine motion-capture and local pose-reta
 
 # BlackEngine MotionCapture
 
-Read the repository AGENTS.md and README before editing. The current repository is a scaffold; no shipped source or verified device capability yet.
+Read the repository AGENTS.md and README before editing. The current repository is an unqualified public development checkpoint; no verified compiler execution or device capability yet. MediaDevices is pinned in the authored v3 lock; never float or auto-update its branch.
 
 ## Architecture invariants
 

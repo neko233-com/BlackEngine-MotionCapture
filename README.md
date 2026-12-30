@@ -1,20 +1,21 @@
 # BlackEngine-MotionCapture
 
-Optional offline pose-stream and calibrated skeletal retargeting module for BlackEngine. MIT.
+**Public development checkpoint; not compiler-qualified or released. MIT.**
+Pure rotation-only retarget controller with one pinned shared MediaDevices contract dependency. No camera/ML model, hardware inference, tracking performance, live platform support, or automatic engine integration is implemented. No FFI, network, clock, or device acquisition.
 
-**Status: development scaffold.** This repository currently contains design and engineering guidance, not a qualified motion-capture runtime. No camera or microphone access, ML inference model, device driver, native provider, editor integration, or release artifact is shipped yet.
+## Checked contract
+- Source and target skeletons contain 1–256 joints, stable ASCII case-sensitive IDs, single root at index 0, parents preceding each child, local rest translations and local bind quaternions in XYZW order. The SHA-256 binds exact source float64 bits, ID order and parent layout. Coordinate convention: right-handed, active Hamilton quaternions, local axes; scales are identity in this first cohort.
+- Map is an explicitly calibrated bijection (target joint index to source index) preserving the parent mapping. Each target joint has an explicit unit quaternion B mapping source-local delta axes to target-local delta axes. Result is normalized targetBind * (B * (inverse(sourceBind)*sourceLocalPose) * inverse(B)). No guessed name correspondence, IK, limb solving, root motion, positional capture, hierarchy change or scale retargeting. Target rest translations are retained.
+- All input quaternions must be finite, squared norm within [0.999,1.001], then normalized. Confidence is finite in [0,1]; any joint below threshold refuses the whole frame without advancing state. Floats use tolerance-based verification, not cross-CPU bitwise claims. Output lists newly owned; stream owns copies of calibrated map/rest/bases.
+- Provider/device identity, generation and schema digest must match. Positive sequence and nonnegative nanosecond timestamp strictly increase after the first accepted frame; count gaps explicitly (first observation initializes the sequence, no synthetic prior frames). No hidden interpolation, stale frame, fallback or cross-generation merge. Close is explicit; no thread safety claim (single owner).
+- Outputs are actor-local rotation.xyzw/rest translation.xyz compatible in concept with BlackEngine glTF SkinPose local TRS; no adapter mutation of engine yet.
 
-## Planned first supported scope
+## Future shared media/inference provider boundary
+Use the separately qualified MediaDevices.VideoFrame {Format, TimestampNanoseconds, Sequence, Bytes} and DeviceIdentity {Provider, Identifier, Generation}; single-plane Gray8/RGBA8/BGRA8 initially; the host owns device authorization and frame copy. A provider accepts a frame synchronously or by an explicit owned async lease, returns either a typed PoseObservation (exact timestamp/sequence/generation/schema) or explicit unavailable/cancel/error, with no retained raw pointers. Device identities use the exact shared IsValidDevice contract; joint IDs alone use the narrower stable ASCII schema. An approved calibration maps provider joint coordinates/quats into this exact local schema. The MediaDevices public development checkpoint is pinned to exact commit 24c23a4da590147d5b7b30aed601d0f12dae8fc9 in the authored v3 lock; it is not a stable package release. CreateForDevice and MatchesCapturedFrame use the typed identity and frame validation without retaining the input. Synthetic/recorded PoseObservation is sufficient for this controller. ML weights, hardware selection, latency, cancellation and platform-specific host code are separate qualification gates.
 
-- A typed, bounded local-quaternion pose stream with explicit skeleton signatures, provider identity, capture generation, timestamps and sequence numbers.
-- Rotation-only retargeting through an explicitly calibrated, one-to-one parent-preserving joint map. Target rest translations remain unchanged. Missing or low-confidence joints refuse the whole candidate frame; gaps are reported rather than silently interpolated.
-- A separate landmark inference provider boundary. An optional Apple Vision provider is a candidate for supported Apple devices; an offline portable provider needs independently verified runtime and model provenance. Landmark positions do not directly determine full joint rotations.
-- No automatic model or background downloads, private-frame upload, sensor activation, hidden platform fallback, or claim of solving arbitrary skeletons, IK, root motion, or positional capture.
-
-The first source candidate will be admitted only after the shared media-device contract and an exact supported Wang compiler are available. Actual qualification uses explicit `CWANG=0` and bounded public hosted runner checks.
+## Planned qualification
+On free standard public hosted runner with exact verified official Wang release, CWANG=0: first explicitly install MediaDevices at the locked exact commit using the supported named-branch install command; verify wang.lock is unchanged, then wang check . --ownership; wang test tests/MotionCapture.test.wang --strict -j1. The v3 lock is authored against the current schema, not compiler-generated; no floating branch resolution or lock update allowed. If previous official compiler refuses current syntax, wait for qualified next release, never rewrite to legacy. Only claim actual measured runtime after pass. Tests nontrivial +90 source X, +90 Z basis and target +90 Y → 180° target Y, bind offsets preserved, unique mapping, bad norm, stale generation/time, gaps and post-close refusal. No real devices.
 
 ## 中文
 
-本项目是 BlackEngine 的可选离线动作捕捉与骨骼重定向模块，目前仅建立公开 MIT 工程及研发边界。尚未提供真实摄像头、ML 推理、设备驱动或稳定发布。首阶段为纯本地四元数旋转重定向，后续将分别验证媒体设备、姿态推理、关节求解和引擎适配。不会自动下载模型、上传私人画面或启用设备。
-
-License: [MIT](LICENSE).
+公开 MIT 开发阶段源码，尚未通过正式编译器、运行时或设备测试。首阶段仅提供显式标定的本地四元数旋转重定向、严格的骨骼拓扑和媒体帧身份检查。无摄像头激活、ML 推理、位置求解、IK 或自动上传/下载。共享 MediaDevices 固定到上述提交，禁止浮动解析或擅自更新锁。
