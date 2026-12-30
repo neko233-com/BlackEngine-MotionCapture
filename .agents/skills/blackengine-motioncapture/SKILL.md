@@ -5,14 +5,14 @@ description: Develop the optional BlackEngine motion-capture and local pose-reta
 
 # BlackEngine MotionCapture
 
-Read the repository AGENTS.md and README before editing. The current repository is an unqualified public development checkpoint; no verified compiler execution or device capability yet. MediaDevices is pinned in the authored v3 lock; never float or auto-update its branch.
+Read the repository AGENTS.md and README before editing. Public development checkpoint; official 1.0.11 Mac strict/source VM6/6 actual, WBC/native and inference/physical device capability unqualified. MediaDevices is pinned in the authored v3 lock; never float or auto-update its branch.
 
 ## Architecture invariants
 
 1. Capture frame ownership and OS permissions belong to the shared MediaDevices layer. Prefer owned buffers; bind provider, device, generation, timestamp and sequence. No default device access.
 2. Inference is optional and isolated. It returns status and typed landmarks with coordinate conventions, validity and known/unknown confidence. A landmark position is not a quaternion rotation.
 3. Joint solving explicitly validates calibrated geometry and refuses underdetermined/missing information. Retarget uses a single admitted topology and exact one-to-one parent-preserving map, explicit bind and basis rotations, finite normalized XYZW Hamilton quaternions, and unchanged target rest translations in the first rotation-only scope.
-4. Precompute calibrated L/R factors by target joint, including mapped source bind. Keep quaternion math scalar float64; no temporary heap quaternion or unsupported float64 POD value struct. ApplyBuffered writes fixed private scratch, exposes only scalar checked reads with one live stream-local sequence lease, and refuses busy before mutation. Release/Close revoke reads. Never retain input or grow scratch in the hot path. Apply returns independent owned snapshots.
+4. Precompute calibrated L/R factors by target joint, including mapped source bind. Keep quaternion math scalar float64; no temporary heap quaternion or unsupported float64 POD value struct. ApplyBuffered writes fixed private scratch, exposes only ordinary typed Option scalar functions OutputRotation/OutputTranslation/OutputMissing (stream as explicit borrowed argument, no sentinel or copy of arrays) with one live stream-local sequence lease, and refuses busy before mutation. Release/Close revoke reads. Never retain input or grow scratch in the hot path. Apply returns independent owned snapshots.
 5. Successful frame application advances the stream exactly once. On malformed/foreign/stale/low-confidence input, reject without accepted-cursor or output-lease mutation (private inactive scratch may be partly written). Report gaps rather than inventing frames.
 6. Do not claim ML, camera, hardware or performance support from synthetic math or mock providers. No network model fetch or private frame upload. Optional models require separately approved immutable artifact custody and licensing.
 

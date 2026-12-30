@@ -116,17 +116,6 @@ pub class RetargetStream {
     pub fn OutputJointCount(sequence:int64)->int32{
         if(!self.HasOutput(sequence)){return 0;}return self.MapToSource.Len();
     }
-    pub fn OutputRotation(sequence:int64,index:int32)->Option<float64>{
-        if(!self.HasOutput(sequence)||index<0||index>=self.Scratch.Len()){return Option.None();}
-        return Option.Some(self.Scratch[index]);
-    }
-    pub fn OutputTranslation(sequence:int64,index:int32)->Option<float64>{
-        if(!self.HasOutput(sequence)||index<0||index>=self.TargetOffset.Len()){return Option.None();}
-        return Option.Some(self.TargetOffset[index]);
-    }
-    pub fn OutputMissing(sequence:int64)->Option<int64>{
-        if(!self.HasOutput(sequence)){return Option.None();}return Option.Some(self.LastMissing);
-    }
     pub fn ReleaseOutput(sequence:int64)->bool{
         if(!self.HasOutput(sequence)){return false;}self.LeaseActive=false;return true;
     }
@@ -143,6 +132,19 @@ pub class RetargetStream {
             Generation:self.Generation,TimestampNanoseconds:self.LastTime,Sequence:self.LastSeq,
             MissingSequences:missing,LocalRotations:quats,LocalTranslations:offsets};
     }
+}
+// Ordinary typed Option functions: access stays in this declaring module.
+// No scalar sentinel, mutable buffer escape, copied array or new lease.
+pub fn OutputRotation(stream:RetargetStream,sequence:int64,index:int32)->Option<float64>{
+    if(!stream.HasOutput(sequence)||index<0||index>=stream.Scratch.Len()){return Option.None();}
+    return Option.Some(stream.Scratch[index]);
+}
+pub fn OutputTranslation(stream:RetargetStream,sequence:int64,index:int32)->Option<float64>{
+    if(!stream.HasOutput(sequence)||index<0||index>=stream.TargetOffset.Len()){return Option.None();}
+    return Option.Some(stream.TargetOffset[index]);
+}
+pub fn OutputMissing(stream:RetargetStream,sequence:int64)->Option<int64>{
+    if(!stream.HasOutput(sequence)){return Option.None();}return Option.Some(stream.LastMissing);
 }
 fn BadStream(code:string)->RetargetStream{
     return new RetargetStream{Opened:false,Code:code,Provider:"",DeviceIdentifier:"",Generation:0,SourceSha:"",TargetSha:"",Threshold:1.0,

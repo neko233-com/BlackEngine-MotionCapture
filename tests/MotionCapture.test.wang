@@ -82,23 +82,29 @@ fn Observation(sha:string,generation:int64,seq:int64,time:int64,confidence:float
     const source=Source();const hash=MotionCapture.SchemaSha256(source);
     var stream=MotionCapture.Create(source,Target(),[0,1],Basis(),"Mock","Recorded01",7,0.75);
     AssertEq(stream.ApplyBuffered(Observation(hash,7,1,100,1.0)),"");Assert(stream.HasOutput(1));
-    AssertEq(stream.OutputJointCount(1),2);Near(Option.UnwrapOr(stream.OutputRotation(1,5),-9.0),1.0);
-    Near(Option.UnwrapOr(stream.OutputTranslation(1,3),-9.0),2.0);
-    AssertEq(Option.UnwrapOr(stream.OutputRotation(2,5),-9.0),-9.0);
-    AssertEq(Option.UnwrapOr(stream.OutputRotation(1,-1),-9.0),-9.0);
-    AssertEq(Option.UnwrapOr(stream.OutputRotation(1,8),-9.0),-9.0);
+    AssertEq(stream.OutputJointCount(1),2);Near(Option.UnwrapOr(MotionCapture.OutputRotation(stream,1,5),-9.0),1.0);
+    Near(Option.UnwrapOr(MotionCapture.OutputTranslation(stream,1,3),-9.0),2.0);
+    Assert(Option.IsSome(MotionCapture.OutputRotation(stream,1,0)));Near(Option.UnwrapOr(MotionCapture.OutputRotation(stream,1,0),-9.0),0.0);
+    Assert(Option.IsSome(MotionCapture.OutputMissing(stream,1)));AssertEq(Option.UnwrapOr(MotionCapture.OutputMissing(stream,1),-1),0);
+    Assert(Option.IsNone(MotionCapture.OutputRotation(stream,2,0)));Assert(Option.IsNone(MotionCapture.OutputTranslation(stream,1,6)));
+    Assert(Option.IsNone(MotionCapture.OutputTranslation(stream,1,-1)));Assert(Option.IsNone(MotionCapture.OutputMissing(stream,2)));
+    AssertEq(Option.UnwrapOr(MotionCapture.OutputRotation(stream,2,5),-9.0),-9.0);
+    AssertEq(Option.UnwrapOr(MotionCapture.OutputRotation(stream,1,-1),-9.0),-9.0);
+    AssertEq(Option.UnwrapOr(MotionCapture.OutputRotation(stream,1,8),-9.0),-9.0);
     Assert(!stream.ReleaseOutput(2));
     AssertEq(stream.ApplyBuffered(Observation(hash,7,2,200,1.0)),"output_busy");
     AssertEq(stream.LastSequence(),1);Assert(stream.HasOutput(1));
     Assert(!stream.Apply(Observation(hash,7,3,300,1.0)).Ok);Assert(stream.ReleaseOutput(1));
     Assert(!stream.ReleaseOutput(1));Assert(!stream.HasOutput(1));
+    Assert(Option.IsNone(MotionCapture.OutputRotation(stream,1,0)));Assert(Option.IsNone(MotionCapture.OutputTranslation(stream,1,0)));Assert(Option.IsNone(MotionCapture.OutputMissing(stream,1)));
     // Last joint failure occurs after private scratch was partly written.
     AssertEq(stream.ApplyBuffered(Observation(hash,7,4,400,0.1)),"confidence");
     AssertEq(stream.LastSequence(),1);Assert(!stream.HasOutput(4));
     AssertEq(stream.ApplyBuffered(Observation(hash,7,7,700,1.0)),"");
-    AssertEq(Option.UnwrapOr(stream.OutputMissing(7),-1),5);Assert(!stream.HasOutput(1));
+    AssertEq(Option.UnwrapOr(MotionCapture.OutputMissing(stream,7),-1),5);Assert(!stream.HasOutput(1));
     Assert(stream.Close());Assert(!stream.HasOutput(7));Assert(!stream.ReleaseOutput(7));
-    AssertEq(Option.UnwrapOr(stream.OutputRotation(7,5),-9.0),-9.0);
+    Assert(Option.IsNone(MotionCapture.OutputRotation(stream,7,0)));Assert(Option.IsNone(MotionCapture.OutputTranslation(stream,7,0)));Assert(Option.IsNone(MotionCapture.OutputMissing(stream,7)));
+    AssertEq(Option.UnwrapOr(MotionCapture.OutputRotation(stream,7,5),-9.0),-9.0);
 }
 @Test fn MappedBindAndReusableOutputAtMaximumJoints(){
     var ids:[string]=[];var parents:[int32]=[];var bind:[float64]=[];var translations:[float64]=[];
@@ -129,7 +135,7 @@ fn Observation(sha:string,generation:int64,seq:int64,time:int64,confidence:float
     for i in 1..33{
         pose.TimestampNanoseconds=i as int64;pose.Sequence=i as int64;
         AssertEq(stream.ApplyBuffered(pose),"");AssertEq(stream.OutputJointCount(i),256);
-        for j in 0..256{Near(Option.UnwrapOr(stream.OutputRotation(i,j*4+2),9.0),0.0);Near(Math.Abs(Option.UnwrapOr(stream.OutputRotation(i,j*4+3),9.0)),1.0);}
+        for j in 0..256{Near(Option.UnwrapOr(MotionCapture.OutputRotation(stream,i,j*4+2),9.0),0.0);Near(Math.Abs(Option.UnwrapOr(MotionCapture.OutputRotation(stream,i,j*4+3),9.0)),1.0);}
         Assert(stream.ReleaseOutput(i));
     }
     Assert(stream.Close());
