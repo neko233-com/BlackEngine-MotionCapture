@@ -1,6 +1,6 @@
 # BlackEngine-MotionCapture
 
-**Public MIT development checkpoint; official 1.0.11 Mac strict/source-VM qualified, WBC/native and device qualification pending. Not a package release.**
+**Public MIT development checkpoint; official 1.0.11 Mac strict/source-VM and Linux x64 strict/source/WBC/native qualified for the pure controller; device qualification pending. Not a package release.**
 Pure rotation-only retarget controller with one pinned shared MediaDevices readonly descriptor-class contract dependency. No camera/ML model, hardware inference, tracking performance, live platform support, or automatic engine integration is implemented. No FFI, network, clock, or device acquisition.
 
 ## Checked contract
@@ -31,8 +31,25 @@ strict ownership 0 (56 functions,2 modules) and source VM6/6, including
 explicit Some(0)/None, stale/revoked lease and maximum-joint fixture.
 Strict receipt `80334c96db628c8ba70bc5b601180533c3b63e6d6ac9aec5bb0a844327a509c1`;
 VM receipt `e9c6a4bd538027a7a37d4dd3e6102b0b7064928c7d9db1a3b1169919ca136d16`.
-WBC/native, inference, latency and physical devices are still unqualified.
+### Official Linux x64 pure-controller qualification
+
+Exact source checkpoint `05b48c6db86d0e46da37f66a953da878b6c14e8c`,
+standard public Linux x64 hosted gate run `52745000264` attempt1, artifact
+18239050379 (ZIP SHA256 `e86a82f19bb11be220156ab2d5ccbb370befcd999e287382e4bde21263427191`).
+Actual Wang v1.0.11 target compiler SHA256
+`6d9e46b347e4f833bdf36102db3267db7957fd7df71aff0c242ab5cf8816b5e2`,
+scoped ELF provider in-tree-elf-experimental, CWANG=0, CLI-only static
+Linux package (no host sidecar asserted). Exact MediaDevices dependency
+and lock SHA unchanged. Strict ownership 0; six expected tests executed
+and passed in **each** source VM, WBC and native lane (18/18 total).
+Generated native SHA256
+`8fd2bac1216373a69c349945c453ba8e8beaa3e2e04eef6f152c9b58bbc28e09`;
+qualification receipt SHA256
+`bb7baa29b36fc041dc55a4fcaf10c0f207b35bf8e3d7fcffdf437657970e51a4`.
+No Mac WBC/native equivalence, other target, inference, latency, camera
+or physical device qualification asserted; no stable package release.
+
 
 ## 中文
 
-公开 MIT 开发阶段源码，正式 Wang 1.0.11 Mac 严格所有权检查与源 VM 6/6 已通过；WBC、原生编译及设备测试仍未完成。首阶段仅提供显式标定的本地四元数旋转重定向、严格的骨骼拓扑和媒体帧身份检查。无摄像头激活、ML 推理、位置求解、IK 或自动上传/下载。共享 MediaDevices 固定到上述提交，禁止浮动解析或擅自更新锁。
+公开 MIT 开发阶段源码，正式 Wang 1.0.11 Mac 严格所有权检查与源 VM 6/6 已通过；Linux x64 严格检查及源 VM、WBC、原生三模式各 6/6 已通过（纯重定向控制器）。实际设备及推理仍未完成。首阶段仅提供显式标定的本地四元数旋转重定向、严格的骨骼拓扑和媒体帧身份检查。无摄像头激活、ML 推理、位置求解、IK 或自动上传/下载。共享 MediaDevices 固定到上述提交，禁止浮动解析或擅自更新锁。

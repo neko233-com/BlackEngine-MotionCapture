@@ -5,7 +5,7 @@ description: Develop the optional BlackEngine motion-capture and local pose-reta
 
 # BlackEngine MotionCapture
 
-Read the repository AGENTS.md and README before editing. Public development checkpoint; official 1.0.11 Mac strict/source VM6/6 actual, WBC/native and inference/physical device capability unqualified. MediaDevices is pinned in the authored v3 lock; never float or auto-update its branch.
+Read the repository AGENTS.md and README before editing. Public development checkpoint; official 1.0.11 Mac strict/source VM6/6 and Linux x64 strict/source VM6/WBC6/native6 actual for the pure controller; inference/physical device capability unqualified. MediaDevices is pinned in the authored v3 lock; never float or auto-update its branch.
 
 ## Architecture invariants
 
