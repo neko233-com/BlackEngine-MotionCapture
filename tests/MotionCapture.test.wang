@@ -35,6 +35,8 @@ fn Observation(sha:string,generation:int64,seq:int64,time:int64,confidence:float
     const time=stream.Apply(Observation(hash,7,11,999,1.0));Assert(!time.Ok);AssertEq(stream.LastSequence(),10);
     const gap=stream.Apply(Observation(hash,7,13,1300,1.0));Assert(gap.Ok);AssertEq(gap.MissingSequences,2);AssertEq(stream.LastSequence(),13);
     Assert(stream.Close());Assert(!stream.Close());Assert(!stream.Apply(Observation(hash,7,14,1400,1.0)).Ok);
+    // Owned snapshot remains readable after later accepted frames and Close.
+    Near(Math.Abs(result.LocalRotations[5]),1.0);Near(result.LocalTranslations[3],2.0);
 }
 @Test fn RejectMalformedMapAndPose(){
     const s=Source();const t=Target();const hash=MotionCapture.SchemaSha256(s);
@@ -74,4 +76,61 @@ fn Observation(sha:string,generation:int64,seq:int64,time:int64,confidence:float
     Assert(!MotionCapture.MatchesCapturedFrame(pose,device,bad));
     Assert(!MotionCapture.MatchesCapturedFrame(Observation(sha,7,2,1000,1.0),device,frame));
     Assert(stream.Apply(pose).Ok);AssertEq(Crypto.HexEncode(frame.Bytes),"102030ff");Assert(stream.Close());
+}
+
+@Test fn BufferedLeaseBackpressureAndRevocation(){
+    const source=Source();const hash=MotionCapture.SchemaSha256(source);
+    var stream=MotionCapture.Create(source,Target(),[0,1],Basis(),"Mock","Recorded01",7,0.75);
+    AssertEq(stream.ApplyBuffered(Observation(hash,7,1,100,1.0)),"");Assert(stream.HasOutput(1));
+    AssertEq(stream.OutputJointCount(1),2);Near(Option.UnwrapOr(stream.OutputRotation(1,5),-9.0),1.0);
+    Near(Option.UnwrapOr(stream.OutputTranslation(1,3),-9.0),2.0);
+    AssertEq(Option.UnwrapOr(stream.OutputRotation(2,5),-9.0),-9.0);
+    AssertEq(Option.UnwrapOr(stream.OutputRotation(1,-1),-9.0),-9.0);
+    AssertEq(Option.UnwrapOr(stream.OutputRotation(1,8),-9.0),-9.0);
+    Assert(!stream.ReleaseOutput(2));
+    AssertEq(stream.ApplyBuffered(Observation(hash,7,2,200,1.0)),"output_busy");
+    AssertEq(stream.LastSequence(),1);Assert(stream.HasOutput(1));
+    Assert(!stream.Apply(Observation(hash,7,3,300,1.0)).Ok);Assert(stream.ReleaseOutput(1));
+    Assert(!stream.ReleaseOutput(1));Assert(!stream.HasOutput(1));
+    // Last joint failure occurs after private scratch was partly written.
+    AssertEq(stream.ApplyBuffered(Observation(hash,7,4,400,0.1)),"confidence");
+    AssertEq(stream.LastSequence(),1);Assert(!stream.HasOutput(4));
+    AssertEq(stream.ApplyBuffered(Observation(hash,7,7,700,1.0)),"");
+    AssertEq(Option.UnwrapOr(stream.OutputMissing(7),-1),5);Assert(!stream.HasOutput(1));
+    Assert(stream.Close());Assert(!stream.HasOutput(7));Assert(!stream.ReleaseOutput(7));
+    AssertEq(Option.UnwrapOr(stream.OutputRotation(7,5),-9.0),-9.0);
+}
+@Test fn MappedBindAndReusableOutputAtMaximumJoints(){
+    var ids:[string]=[];var parents:[int32]=[];var bind:[float64]=[];var translations:[float64]=[];
+    var map:[int32]=[];var basis:[float64]=[];var input:[float64]=[];var confidence:[float64]=[];
+    for i in 0..256{
+        ids.Push("Joint"+ToString(i));if(i==0){parents.Push(-1);map.Push(0);}else{parents.Push(0);if(i==1){map.Push(2);}else if(i==2){map.Push(1);}else{map.Push(i);}}
+        // Alternating source bind along Z, with input exactly equal to it.
+        bind.Push(0.0);bind.Push(0.0);
+        if(i%2==0){bind.Push(0.0);bind.Push(1.0);input.Push(0.0);input.Push(0.0);input.Push(0.0);input.Push(1.0);}
+        else{bind.Push(0.7071067811865476);bind.Push(0.7071067811865476);input.Push(0.0);input.Push(0.0);input.Push(0.7071067811865476);input.Push(0.7071067811865476);}
+        translations.Push(0.0);translations.Push(0.0);translations.Push(0.0);
+        basis.Push(0.0);basis.Push(0.0);basis.Push(0.0);basis.Push(1.0);confidence.Push(1.0);
+    }
+    const source=new MotionCapture.Skeleton{Ids:ids,Parents:parents,BindRotations:bind,BindTranslations:translations};
+    var targetIds:[string]=[];var targetParents:[int32]=[];var targetBind:[float64]=[];var targetOffsets:[float64]=[];
+    for i in 0..256{
+        targetIds.Push("Target"+ToString(i));if(i==0){targetParents.Push(-1);}else{targetParents.Push(0);}
+        targetBind.Push(0.0);targetBind.Push(0.0);targetBind.Push(0.0);targetBind.Push(1.0);
+        targetOffsets.Push(0.0);targetOffsets.Push(0.0);targetOffsets.Push(0.0);
+    }
+    const target=new MotionCapture.Skeleton{Ids:targetIds,Parents:targetParents,BindRotations:targetBind,BindTranslations:targetOffsets};
+    const sha=MotionCapture.SchemaSha256(source);
+    var stream=MotionCapture.Create(source,target,map,basis,"Mock","Recorded01",7,0.75);Assert(stream.Ready());
+    // 256 scalar joints, 32 accepted observations, no actual device or clock.
+    // Source joints 1 and 2 are permuted and have distinct bind rotations.
+    var pose=new MotionCapture.PoseObservation{Provider:"Mock",DeviceIdentifier:"Recorded01",Generation:7,
+        TimestampNanoseconds:0,Sequence:0,SchemaSha256:sha,LocalRotations:input,Confidence:confidence};
+    for i in 1..33{
+        pose.TimestampNanoseconds=i as int64;pose.Sequence=i as int64;
+        AssertEq(stream.ApplyBuffered(pose),"");AssertEq(stream.OutputJointCount(i),256);
+        for j in 0..256{Near(Option.UnwrapOr(stream.OutputRotation(i,j*4+2),9.0),0.0);Near(Math.Abs(Option.UnwrapOr(stream.OutputRotation(i,j*4+3),9.0)),1.0);}
+        Assert(stream.ReleaseOutput(i));
+    }
+    Assert(stream.Close());
 }

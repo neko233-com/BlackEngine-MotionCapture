@@ -15,27 +15,13 @@ pub class RetargetedPose {
     TimestampNanoseconds:int64;Sequence:int64;MissingSequences:int64;
     LocalRotations:[float64];LocalTranslations:[float64];
 }
-struct Quaternion {X:float64;Y:float64;Z:float64;W:float64;}
-fn Q(x:float64,y:float64,z:float64,w:float64)->Quaternion{return new Quaternion{X:x,Y:y,Z:z,W:w};}
+// Scalar-only kernel: no temporary value-struct ABI or per-joint heap
+// quaternion allocations. Every input component is read once into a local.
 fn Finite(v:float64)->bool{return v-v==0.0;}
-fn Norm(q:Quaternion)->float64{return q.X*q.X+q.Y*q.Y+q.Z*q.Z+q.W*q.W;}
-fn Unit(q:Quaternion)->bool{
-    if(!Finite(q.X)||!Finite(q.Y)||!Finite(q.Z)||!Finite(q.W)||Math.Abs(q.X)>1.001||Math.Abs(q.Y)>1.001||Math.Abs(q.Z)>1.001||Math.Abs(q.W)>1.001){return false;}
-    const n=Norm(q);return n>=0.999&&n<=1.001;
-}
-fn Normalize(q:Quaternion)->Quaternion{
-    const s=1.0/Math.Sqrt(Norm(q));
-    return Q(q.X*s,q.Y*s,q.Z*s,q.W*s);
-}
-fn Mul(a:Quaternion,b:Quaternion)->Quaternion{
-    return Q(a.W*b.X+a.X*b.W+a.Y*b.Z-a.Z*b.Y,
-             a.W*b.Y-a.X*b.Z+a.Y*b.W+a.Z*b.X,
-             a.W*b.Z+a.X*b.Y-a.Y*b.X+a.Z*b.W,
-             a.W*b.W-a.X*b.X-a.Y*b.Y-a.Z*b.Z);
-}
-fn Conjugate(q:Quaternion)->Quaternion{return Q(-q.X,-q.Y,-q.Z,q.W);}
-fn ReadQ(values:[float64],index:int32)->Quaternion{
-    const n=index*4;return Q(values[n],values[n+1],values[n+2],values[n+3]);
+fn Norm(x:float64,y:float64,z:float64,w:float64)->float64{return x*x+y*y+z*z+w*w;}
+fn CheckedNorm(x:float64,y:float64,z:float64,w:float64)->float64{
+    if(!Finite(x)||!Finite(y)||!Finite(z)||!Finite(w)||Math.Abs(x)>1.001||Math.Abs(y)>1.001||Math.Abs(z)>1.001||Math.Abs(w)>1.001){return 0.0;}
+    const n=Norm(x,y,z,w);if(n<0.999||n>1.001){return 0.0;}return n;
 }
 fn StableId(value:string,max:int32)->bool{
     const raw=value.AsBytes();if(raw.Len()<1||raw.Len()>max){return false;}
@@ -49,7 +35,8 @@ pub fn SchemaSha256(skeleton:Skeleton)->string{
     for i in 0..n{
         const id=skeleton.Ids[i];const parent=skeleton.Parents[i];
         if(!StableId(id,64)||seen.Has(id)||(i==0&&parent!= -1)||(i>0&&(parent<0||parent>=i))){return "";}
-        seen.Set(id,true);const bind=ReadQ(skeleton.BindRotations,i);if(!Unit(bind)){return "";}
+        seen.Set(id,true);const bindAt=i*4;
+        if(CheckedNorm(skeleton.BindRotations[bindAt],skeleton.BindRotations[bindAt+1],skeleton.BindRotations[bindAt+2],skeleton.BindRotations[bindAt+3])==0.0){return "";}
         wire+=id+"|"+ToString(parent);
         // Exact input float64 bits, not locale-dependent decimal formatting.
         for j in 0..4{wire+="|"+ToString(Math.Float64ToBits(skeleton.BindRotations[i*4+j]));}
@@ -69,8 +56,9 @@ fn Rejected(code:string)->RetargetedPose{
 pub class RetargetStream {
     private Opened:bool;private Code:string;private Provider:string;private DeviceIdentifier:string;
     private Generation:int64;private SourceSha:string;private TargetSha:string;private Threshold:float64;
-    private SourceBind:[float64];private TargetBind:[float64];private TargetOffset:[float64];
-    private MapToSource:[int32];private AxisBasis:[float64];
+    private Left:[float64];private Right:[float64];private TargetOffset:[float64];
+    private MapToSource:[int32];private Scratch:[float64];
+    private LeaseActive:bool;private LastMissing:int64;
     private LastSeq:int64;private LastTime:int64;
     pub fn Ready()->bool{return self.Opened;}
     pub fn Error()->string{return self.Code;}
@@ -79,34 +67,78 @@ pub class RetargetStream {
     pub fn LastSequence()->int64{return self.LastSeq;}
     pub fn Close()->bool{
         if(!self.Opened){return false;}
-        self.Opened=false;self.Code="closed";self.SourceBind=[];self.TargetBind=[];self.TargetOffset=[];self.MapToSource=[];self.AxisBasis=[];
+        self.Opened=false;self.Code="closed";self.LeaseActive=false;self.Left=[];self.Right=[];self.TargetOffset=[];self.MapToSource=[];self.Scratch=[];
         return true;
     }
-    // Input is immutable during this synchronous call. Candidate output is
-    // freshly owned; no input list or provider buffer is retained. Failure
-    // leaves the accepted sequence and timestamp unchanged.
-    pub fn Apply(observation:PoseObservation)->RetargetedPose{
-        if(!self.Opened){return Rejected("closed_or_invalid");}
+    // A single owner drives the stream. The receipt sequence names a live
+    // lease ON THIS stream only, not a transferable cross-stream capability.
+    // No arrays or borrowed storage escape. A busy stream does not queue or
+    // retain input: the caller may retry with the latest available frame.
+    pub fn ApplyBuffered(observation:PoseObservation)->string{
+        if(!self.Opened){return "closed_or_invalid";}
+        if(self.LeaseActive){return "output_busy";}
         if(observation.Provider!=self.Provider||observation.DeviceIdentifier!=self.DeviceIdentifier||observation.Generation!=self.Generation
-            ||observation.SchemaSha256!=self.SourceSha){return Rejected("foreign_generation_or_schema");}
+            ||observation.SchemaSha256!=self.SourceSha){return "foreign_generation_or_schema";}
         if(observation.Sequence<=0||observation.TimestampNanoseconds<0||observation.Sequence<=self.LastSeq
-            ||(self.LastSeq>0&&observation.TimestampNanoseconds<=self.LastTime)){return Rejected("stale_or_nonmonotonic");}
-        const n=self.MapToSource.Len();if(observation.LocalRotations.Len()!=n*4||observation.Confidence.Len()!=n){return Rejected("pose_shape");}
-        var quats:[float64]=[];var offsets:[float64]=[];
+            ||(self.LastSeq>0&&observation.TimestampNanoseconds<=self.LastTime)){return "stale_or_nonmonotonic";}
+        const n=self.MapToSource.Len();if(observation.LocalRotations.Len()!=n*4||observation.Confidence.Len()!=n){return "pose_shape";}
         for i in 0..n {
             const source=self.MapToSource[i];const confidence=observation.Confidence[source];
-            if(!Finite(confidence)||confidence<self.Threshold||confidence>1.0){return Rejected("confidence");}
-            const sample=ReadQ(observation.LocalRotations,source);if(!Unit(sample)){return Rejected("rotation");}
-            const bind=ReadQ(self.SourceBind,source);const target=ReadQ(self.TargetBind,i);const basis=ReadQ(self.AxisBasis,i);
-            const delta=Mul(Conjugate(bind),Normalize(sample));
-            const rotated=Mul(Mul(basis,delta),Conjugate(basis));
-            const candidate=Mul(target,rotated);if(!Unit(candidate)){return Rejected("retarget_rotation");}
-            const q=Normalize(candidate);
-            quats.Push(q.X);quats.Push(q.Y);quats.Push(q.Z);quats.Push(q.W);
-            offsets.Push(self.TargetOffset[i*3]);offsets.Push(self.TargetOffset[i*3+1]);offsets.Push(self.TargetOffset[i*3+2]);
+            if(!Finite(confidence)||confidence<self.Threshold||confidence>1.0){return "confidence";}
+            const k=source*4;const j=i*4;
+            const vx=observation.LocalRotations[k];const vy=observation.LocalRotations[k+1];const vz=observation.LocalRotations[k+2];const vw=observation.LocalRotations[k+3];
+            const vn=CheckedNorm(vx,vy,vz,vw);if(vn==0.0){return "rotation";}
+            const sn=1.0/Math.Sqrt(vn);
+            const sx=vx*sn;const sy=vy*sn;const sz=vz*sn;const sw=vw*sn;
+            const lx=self.Left[j];const ly=self.Left[j+1];const lz=self.Left[j+2];const lw=self.Left[j+3];
+            const rx=self.Right[j];const ry=self.Right[j+1];const rz=self.Right[j+2];const rw=self.Right[j+3];
+            // Hamilton product L * normalized sample, followed by R.
+            const mx=lw*sx+lx*sw+ly*sz-lz*sy;
+            const my=lw*sy-lx*sz+ly*sw+lz*sx;
+            const mz=lw*sz+lx*sy-ly*sx+lz*sw;
+            const mw=lw*sw-lx*sx-ly*sy-lz*sz;
+            const cx=mw*rx+mx*rw+my*rz-mz*ry;
+            const cy=mw*ry-mx*rz+my*rw+mz*rx;
+            const cz=mw*rz+mx*ry-my*rx+mz*rw;
+            const cw=mw*rw-mx*rx-my*ry-mz*rz;
+            const cn=CheckedNorm(cx,cy,cz,cw);if(cn==0.0){return "retarget_rotation";}
+            const qn=1.0/Math.Sqrt(cn);
+            const qx=cx*qn;const qy=cy*qn;const qz=cz*qn;const qw=cw*qn;
+            self.Scratch.Set(j,qx);self.Scratch.Set(j+1,qy);self.Scratch.Set(j+2,qz);self.Scratch.Set(j+3,qw);
         }
+        // On any earlier failure scratch may contain private partial data,
+        // but no lease is minted and no accepted sequence changes.
         var missing:int64=0;if(self.LastSeq>0){missing=observation.Sequence-self.LastSeq-1;}
         self.LastSeq=observation.Sequence;self.LastTime=observation.TimestampNanoseconds;
+        self.LastMissing=missing;self.LeaseActive=true;return "";
+    }
+    pub fn HasOutput(sequence:int64)->bool{return self.Opened&&self.LeaseActive&&sequence==self.LastSeq;}
+    pub fn OutputJointCount(sequence:int64)->int32{
+        if(!self.HasOutput(sequence)){return 0;}return self.MapToSource.Len();
+    }
+    pub fn OutputRotation(sequence:int64,index:int32)->Option<float64>{
+        if(!self.HasOutput(sequence)||index<0||index>=self.Scratch.Len()){return Option.None();}
+        return Option.Some(self.Scratch[index]);
+    }
+    pub fn OutputTranslation(sequence:int64,index:int32)->Option<float64>{
+        if(!self.HasOutput(sequence)||index<0||index>=self.TargetOffset.Len()){return Option.None();}
+        return Option.Some(self.TargetOffset[index]);
+    }
+    pub fn OutputMissing(sequence:int64)->Option<int64>{
+        if(!self.HasOutput(sequence)){return Option.None();}return Option.Some(self.LastMissing);
+    }
+    pub fn ReleaseOutput(sequence:int64)->bool{
+        if(!self.HasOutput(sequence)){return false;}self.LeaseActive=false;return true;
+    }
+    // Independent owned snapshot for callers that need to keep output across
+    // future updates. Uses the same checked kernel; no separate math path.
+    pub fn Apply(observation:PoseObservation)->RetargetedPose{
+        const code=self.ApplyBuffered(observation);if(code!=""){return Rejected(code);}
+        var quats:[float64]=[];var offsets:[float64]=[];
+        for j in 0..self.Scratch.Len(){quats.Push(self.Scratch[j]);}
+        for j in 0..self.TargetOffset.Len(){offsets.Push(self.TargetOffset[j]);}
+        const missing=self.LastMissing;
+        self.ReleaseOutput(self.LastSeq);
         return new RetargetedPose{Ok:true,Code:"",TargetSchemaSha256:self.TargetSha.AsBytes().AsString(),
             Generation:self.Generation,TimestampNanoseconds:self.LastTime,Sequence:self.LastSeq,
             MissingSequences:missing,LocalRotations:quats,LocalTranslations:offsets};
@@ -114,7 +146,7 @@ pub class RetargetStream {
 }
 fn BadStream(code:string)->RetargetStream{
     return new RetargetStream{Opened:false,Code:code,Provider:"",DeviceIdentifier:"",Generation:0,SourceSha:"",TargetSha:"",Threshold:1.0,
-        SourceBind:[],TargetBind:[],TargetOffset:[],MapToSource:[],AxisBasis:[],LastSeq:0,LastTime:0};
+        Left:[],Right:[],TargetOffset:[],MapToSource:[],Scratch:[],LeaseActive:false,LastMissing:0,LastSeq:0,LastTime:0};
 }
 // All joints mapped one-to-one in the same parent hierarchy. Basis is an
 // explicit calibrated rotation from source-local delta axes into target-local
@@ -124,22 +156,42 @@ pub fn Create(source:Skeleton,target:Skeleton,map:[int32],basis:[float64],provid
     if(!MediaDevices.IsValidDevice(identity)||!Finite(minimumConfidence)||minimumConfidence<0.0||minimumConfidence>1.0){return BadStream("identity_or_threshold");}
     const sourceSha=SchemaSha256(source);const targetSha=SchemaSha256(target);
     const n=target.Ids.Len();if(sourceSha==""||targetSha==""||source.Ids.Len()!=n||map.Len()!=n||basis.Len()!=n*4){return BadStream("schema_or_map_shape");}
-    var seen:Map<int32,bool> = Map.New();var mapping:[int32]=[];var bindAxes:[float64]=[];
-    var sourceBind:[float64]=[];var targetBind:[float64]=[];var offsets:[float64]=[];
+    var seen:Map<int32,bool> = Map.New();var mapping:[int32]=[];
+    var left:[float64]=[];var right:[float64]=[];var offsets:[float64]=[];var scratch:[float64]=[];
     for i in 0..n {
         const s=map[i];if(s<0||s>=n||seen.Has(s)){return BadStream("nonbijective_map");}
         if((i==0&&s!=0)||(i>0&&source.Parents[s]!=map[target.Parents[i]])){return BadStream("parent_mapping");}
         seen.Set(s,true);mapping.Push(s);
-        const ax=ReadQ(basis,i);if(!Unit(ax)){return BadStream("basis");}const b=Normalize(ax);
-        bindAxes.Push(b.X);bindAxes.Push(b.Y);bindAxes.Push(b.Z);bindAxes.Push(b.W);
-        const a=Normalize(ReadQ(source.BindRotations,i));const t=Normalize(ReadQ(target.BindRotations,i));
-        sourceBind.Push(a.X);sourceBind.Push(a.Y);sourceBind.Push(a.Z);sourceBind.Push(a.W);
-        targetBind.Push(t.X);targetBind.Push(t.Y);targetBind.Push(t.Z);targetBind.Push(t.W);
+        const j=i*4;const k=s*4;
+        const vx=basis[j];const vy=basis[j+1];const vz=basis[j+2];const vw=basis[j+3];
+        const vn=CheckedNorm(vx,vy,vz,vw);if(vn==0.0){return BadStream("basis");}
+        const bn=1.0/Math.Sqrt(vn);
+        const bx=vx*bn;const by=vy*bn;const bz=vz*bn;const bw=vw*bn;
+        // Precompute targetBind * basis * inverse(mapped sourceBind).
+        const ax=source.BindRotations[k];const ay=source.BindRotations[k+1];const az=source.BindRotations[k+2];const aw=source.BindRotations[k+3];
+        const tx=target.BindRotations[j];const ty=target.BindRotations[j+1];const tz=target.BindRotations[j+2];const tw=target.BindRotations[j+3];
+        const ian=1.0/Math.Sqrt(Norm(ax,ay,az,aw));
+        const iax=-ax*ian;const iay=-ay*ian;const iaz=-az*ian;const iaw=aw*ian;
+        const ntn=1.0/Math.Sqrt(Norm(tx,ty,tz,tw));
+        const ntx=tx*ntn;const nty=ty*ntn;const ntz=tz*ntn;const ntw=tw*ntn;
+        const mx=ntw*bx+ntx*bw+nty*bz-ntz*by;
+        const my=ntw*by-ntx*bz+nty*bw+ntz*bx;
+        const mz=ntw*bz+ntx*by-nty*bx+ntz*bw;
+        const mw=ntw*bw-ntx*bx-nty*by-ntz*bz;
+        const ux=mw*iax+mx*iaw+my*iaz-mz*iay;
+        const uy=mw*iay-mx*iaz+my*iaw+mz*iax;
+        const uz=mw*iaz+mx*iay-my*iax+mz*iaw;
+        const uw=mw*iaw-mx*iax-my*iay-mz*iaz;
+        const ln=1.0/Math.Sqrt(Norm(ux,uy,uz,uw));
+        const lx=ux*ln;const ly=uy*ln;const lz=uz*ln;const lw=uw*ln;
+        left.Push(lx);left.Push(ly);left.Push(lz);left.Push(lw);
+        right.Push(-bx);right.Push(-by);right.Push(-bz);right.Push(bw);
+        scratch.Push(0.0);scratch.Push(0.0);scratch.Push(0.0);scratch.Push(0.0);
         offsets.Push(target.BindTranslations[i*3]);offsets.Push(target.BindTranslations[i*3+1]);offsets.Push(target.BindTranslations[i*3+2]);
     }
     return new RetargetStream{Opened:true,Code:"",Provider:provider.AsBytes().AsString(),DeviceIdentifier:deviceIdentifier.AsBytes().AsString(),
-        Generation:generation,SourceSha:sourceSha,TargetSha:targetSha,Threshold:minimumConfidence,SourceBind:sourceBind,TargetBind:targetBind,TargetOffset:offsets,
-        MapToSource:mapping,AxisBasis:bindAxes,LastSeq:0,LastTime:0};
+        Generation:generation,SourceSha:sourceSha,TargetSha:targetSha,Threshold:minimumConfidence,Left:left,Right:right,TargetOffset:offsets,
+        MapToSource:mapping,Scratch:scratch,LeaseActive:false,LastMissing:0,LastSeq:0,LastTime:0};
 }
 
 // Typed shared device identity, not an OS permission or mock lease receipt.
